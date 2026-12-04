@@ -72,6 +72,7 @@ jobs:
           COMMITTER_EMAIL: 41898282+github-actions[bot]@users.noreply.github.com
 
       - name: Create or update pull request
+        id: pr
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
@@ -93,12 +94,69 @@ jobs:
             --jq '.[0].number')"
 
           if [ -z "$OPEN_PR" ]; then
-            gh pr create \
+            PR_URL="$(gh pr create \
               --repo "$GITHUB_REPOSITORY" \
               --base "$DEFAULT_BRANCH" \
               --head "$UPDATE_BRANCH" \
               --title "chore: update weekly WakaTime stats" \
-              --body "Automated weekly WakaTime statistics update."
+              --body "Automated weekly WakaTime statistics update.")"
+            OPEN_PR="${PR_URL##*/}"
+            echo "새 PR을 만들었습니다: $PR_URL"
           else
             echo "기존 PR #$OPEN_PR가 새 통계로 업데이트되었습니다."
           fi
+
+          echo "number=$OPEN_PR" >> "$GITHUB_OUTPUT"
+
+      # main-rule(승인 2개, 코드 오너 리뷰)은 저장소 관리자만 우회할 수 있어서
+      # GITHUB_TOKEN 대신 관리자 계정의 토큰(MERGE_TOKEN)으로 머지한다.
+      - name: Merge pull request
+        env:
+          GH_TOKEN: ${{ secrets.MERGE_TOKEN }}
+          PR_NUMBER: ${{ steps.pr.outputs.number }}
+        run: |
+          if [ -z "$GH_TOKEN" ]; then
+            echo "::error::MERGE_TOKEN 시크릿이 설정되지 않았습니다."
+            exit 1
+          fi
+
+          # 머지할 PR이 없는 주에도 토큰 만료나 권한 부족이 바로 드러나도록 먼저 확인한다
+          RULESET_IDS="$(gh api \
+            "repos/$GITHUB_REPOSITORY/rules/branches/$DEFAULT_BRANCH" \
+            --jq '[.[].ruleset_id] | unique | .[]')"
+
+          for RULESET_ID in $RULESET_IDS; do
+            CAN_BYPASS="$(gh api \
+              "repos/$GITHUB_REPOSITORY/rulesets/$RULESET_ID" \
+              --jq '.current_user_can_bypass')"
+
+            case "$CAN_BYPASS" in
+              always | pull_requests_only | exempt) ;;
+              *)
+                echo "::error::MERGE_TOKEN으로는 main 규칙(ruleset $RULESET_ID)을 우회할 수 없습니다. current_user_can_bypass: ${CAN_BYPASS:-없음}"
+                exit 1
+                ;;
+            esac
+          done
+
+          if [ -z "$PR_NUMBER" ]; then
+            echo "머지할 PR이 없습니다. MERGE_TOKEN 확인은 통과했습니다."
+            exit 0
+          fi
+
+          # 방금 만든 PR은 GitHub가 머지 가능 여부를 계산하는 동안 머지가 거부될 수 있어 재시도한다
+          for ATTEMPT in 1 2 3 4 5; do
+            if gh pr merge "$PR_NUMBER" \
+              --repo "$GITHUB_REPOSITORY" \
+              --merge \
+              --admin
+            then
+              exit 0
+            fi
+
+            echo "머지 재시도 대기 중 ($ATTEMPT/5)"
+            sleep 10
+          done
+
+          echo "::error::PR #$PR_NUMBER 머지에 실패했습니다."
+          exit 1
